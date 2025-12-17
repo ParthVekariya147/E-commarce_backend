@@ -2,6 +2,8 @@ import type { Request, Response } from 'express';
 import Order from '../models/Order.js';
 import Cart from '../models/Cart.js';
 import User from '../models/User.js';
+import Product from '../models/Product.js';
+import StockLog from '../models/StockLog.js';
 import type { AuthRequest } from '../middleware/authMiddleware.js';
 import {
     sendOrderConfirmationEmail,
@@ -55,13 +57,16 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
 
         // 3. Calculate Total & Prepare Order Products
         // Refactor: Use Cart's calculated total and persist coupon info
+        // Store product name and image as snapshots for order history
         const orderProducts = cart.items.map((item: any) => {
             const price = item.product.price || 0;
             const qty = item.qty || item.quantity || 1; // Handle both 'qty' and 'quantity' just in case
             return {
                 product: item.product._id,
                 quantity: qty,
-                price: price
+                price: price,
+                name: item.product.name || 'Unknown Product',
+                image: item.product.image || ''
             };
         });
 
@@ -112,7 +117,79 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
             return res.status(400).json({ message: "Invalid Payment Method" });
         }
 
-        // 5. Create Order
+        // 5. Stock Validation & Atomic Deduction
+        // Check stock availability for all products first
+        const stockErrors: { productId: string; productName: string; requested: number; available: number }[] = [];
+
+        for (const item of cart.items) {
+            const product = item.product;
+            const requestedQty = item.qty || item.quantity || 1;
+
+            if (product.countInStock < requestedQty) {
+                stockErrors.push({
+                    productId: product._id.toString(),
+                    productName: product.name,
+                    requested: requestedQty,
+                    available: product.countInStock
+                });
+            }
+        }
+
+        // If any product has insufficient stock, return error
+        if (stockErrors.length > 0) {
+            return res.status(400).json({
+                message: "Insufficient stock available",
+                errors: stockErrors.map(e => ({
+                    product: e.productName,
+                    requested: e.requested,
+                    available: e.available,
+                    message: `Only ${e.available} units available for "${e.productName}", but ${e.requested} requested`
+                }))
+            });
+        }
+
+        // Atomic stock deduction with rollback tracking
+        const deductedProducts: { productId: string; quantity: number; previousStock: number }[] = [];
+
+        try {
+            for (const item of cart.items) {
+                const productId = item.product._id;
+                const requestedQty = item.qty || item.quantity || 1;
+
+                // Atomic update: only succeeds if stock >= requested quantity
+                const updatedProduct = await Product.findOneAndUpdate(
+                    { _id: productId, countInStock: { $gte: requestedQty } },
+                    { $inc: { countInStock: -requestedQty } },
+                    { new: true }
+                );
+
+                if (!updatedProduct) {
+                    // Stock was modified by another request - rollback and fail
+                    throw new Error(`Stock unavailable for product: ${item.product.name}. Please try again.`);
+                }
+
+                // Track for potential rollback and logging
+                deductedProducts.push({
+                    productId: productId.toString(),
+                    quantity: requestedQty,
+                    previousStock: updatedProduct.countInStock + requestedQty // Calculate what it was before
+                });
+            }
+        } catch (stockError: any) {
+            // Rollback: restore stock for already deducted products
+            for (const deducted of deductedProducts) {
+                await Product.findByIdAndUpdate(
+                    deducted.productId,
+                    { $inc: { countInStock: deducted.quantity } }
+                );
+            }
+            return res.status(400).json({
+                message: stockError.message || "Failed to reserve stock. Please try again.",
+                insufficientStock: true
+            });
+        }
+
+        // 6. Create Order
         const newOrder = new Order({
             user: userId,
             products: orderProducts,
@@ -131,6 +208,19 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
         });
 
         const savedOrder = await newOrder.save();
+
+        // 7. Create Stock Log entries for audit trail
+        for (const deducted of deductedProducts) {
+            await StockLog.create({
+                product: deducted.productId,
+                order: savedOrder._id,
+                changeType: 'DEDUCTION',
+                quantity: deducted.quantity,
+                previousStock: deducted.previousStock,
+                newStock: deducted.previousStock - deducted.quantity,
+                reason: `Order placed: ${savedOrder._id}`
+            });
+        }
 
         // 6. Clear Cart (Fix: Properly reset all fields)
         cart.items = [];
@@ -156,7 +246,9 @@ export const createOrder = async (req: AuthRequest, res: Response) => {
 // --- Get My Orders (User) ---
 export const getMyOrders = async (req: AuthRequest, res: Response) => {
     try {
-        const orders = await Order.find({ user: req.user._id }).sort({ createdAt: -1 });
+        const orders = await Order.find({ user: req.user._id })
+            .populate('products.product', 'name image images')
+            .sort({ createdAt: -1 });
         res.json(orders);
     } catch (error: any) {
         res.status(500).json({ message: "Server Error", error: error.message });
@@ -169,6 +261,7 @@ export const getAllOrders = async (req: Request, res: Response) => {
         // Populate user details if needed (e.g., name, email)
         const orders = await Order.find()
             .populate('user', 'name email')
+            .populate('products.product', 'name image images')
             .sort({ createdAt: -1 });
 
         res.json(orders);
@@ -269,7 +362,9 @@ export const trackOrder = async (req: AuthRequest, res: Response) => {
 // --- Get Order By ID (Secure) ---
 export const getOrderById = async (req: AuthRequest, res: Response) => {
     try {
-        const order = await Order.findById(req.params.id).populate('user', 'name email');
+        const order = await Order.findById(req.params.id)
+            .populate('user', 'name email')
+            .populate('products.product', 'name image images');
 
         if (order) {
             // Check authorization: Owner or Admin
@@ -421,12 +516,39 @@ export const bulkCancelOrders = async (req: Request, res: Response) => {
             details: [] as any[]
         };
 
-        // Cancel each order and send emails
+        // Cancel each order, restock products, and send emails
         for (const order of orders) {
             try {
                 const previousStatus = order.orderStatus;
                 order.orderStatus = 'Cancelled';
                 await order.save();
+
+                // Restock products with atomic update & logging
+                for (const item of order.products) {
+                    const productBefore = await Product.findById(item.product);
+                    if (!productBefore) continue;
+
+                    const prevStock = productBefore.countInStock;
+
+                    const updatedProduct = await Product.findByIdAndUpdate(
+                        item.product,
+                        { $inc: { countInStock: item.quantity } },
+                        { new: true }
+                    );
+
+                    if (updatedProduct) {
+                        await StockLog.create({
+                            product: item.product,
+                            order: order._id,
+                            changeType: 'RESTOCK',
+                            quantity: item.quantity,
+                            previousStock: prevStock,
+                            newStock: updatedProduct.countInStock,
+                            reason: `Bulk cancel: Order ${order._id}`
+                        });
+                    }
+                }
+
                 results.cancelled++;
 
                 // Send cancellation email (non-blocking)
@@ -438,7 +560,8 @@ export const bulkCancelOrders = async (req: Request, res: Response) => {
                 results.details.push({
                     orderId: order._id,
                     previousStatus,
-                    success: true
+                    success: true,
+                    productsRestocked: order.products.length
                 });
             } catch (err: any) {
                 results.failed++;

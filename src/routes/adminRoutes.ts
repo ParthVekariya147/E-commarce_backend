@@ -20,7 +20,11 @@ import {
     getInvoice,
     viewInvoice,
     regenerateInvoice,
-    updateOrderStatusAdmin
+    updateOrderStatusAdmin,
+    // Stock Management
+    getStockLogs,
+    // Invoice
+    resendInvoiceEmail
 } from '../controllers/adminController.js';
 import { admin, protect } from '../middleware/authMiddleware.js';
 
@@ -49,10 +53,14 @@ router.put('/orders/:orderId/cancel', protect, admin, cancelOrderByAdmin); // Ca
 router.get('/orders/:orderId/invoice', protect, admin, getInvoice); // Download invoice PDF
 router.get('/orders/:orderId/invoice/view', protect, admin, viewInvoice); // View invoice data (JSON)
 router.post('/orders/:orderId/invoice/regenerate', protect, admin, regenerateInvoice); // Regenerate invoice PDF
+router.post('/orders/:orderId/invoice/resend', protect, admin, resendInvoiceEmail); // Resend invoice email
 
 // User Management (Customer 360)
 router.get('/users/:userId', protect, admin, getUserProfileByAdmin);
 router.put('/users/:userId/block', protect, admin, toggleUserBlockStatus);
+
+// 📦 Stock Management
+router.get('/stock-logs/:productId', protect, admin, getStockLogs); // View stock logs for a product (use 'all' for all products)
 
 // Reporting
 router.get('/reports/sales', protect, admin, exportSalesStats);

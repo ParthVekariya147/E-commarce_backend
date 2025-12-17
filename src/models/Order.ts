@@ -5,6 +5,8 @@ interface IOrderItem {
     product: mongoose.Types.ObjectId;
     quantity: number;
     price: number;
+    image: string;
+    name: string;
 }
 
 // Interface for Order Document
@@ -42,6 +44,7 @@ export interface IOrder extends Document {
     subtotal?: number;
     discountAmount?: number;
     couponCode?: string;
+    invoiceResentAt?: Date;
     createdAt: Date;
     updatedAt: Date;
 }
@@ -67,6 +70,14 @@ const OrderSchema = new Schema<IOrder>(
                 },
                 price: {
                     type: Number,
+                    required: true,
+                },
+                image: {
+                    type: String,
+                    required: true,
+                },
+                name: {
+                    type: String,
                     required: true,
                 },
             },
@@ -120,6 +131,9 @@ const OrderSchema = new Schema<IOrder>(
         subtotal: { type: Number },
         discountAmount: { type: Number },
         couponCode: { type: String },
+        invoiceResentAt: {
+            type: Date,
+        },
         paymentId: {
             type: String,
         },

@@ -5,6 +5,7 @@ import Admin from '../models/Admin.js';
 import Order from '../models/Order.js';
 import User from '../models/User.js';
 import Product from '../models/Product.js';
+import StockLog from '../models/StockLog.js';
 import type { AuthRequest } from '../middleware/authMiddleware.js';
 import {
   sendOrderShippedEmail,
@@ -293,12 +294,32 @@ export const cancelOrderByAdmin = async (req: Request, res: Response) => {
       sendOrderCancelledEmail(user, order);
     }
 
-    // C. Restock Products
+    // C. Restock Products with Atomic Update & Logging
     for (const item of order.products) {
-      const product = await Product.findById(item.product);
-      if (product) {
-        product.countInStock += item.quantity;
-        await product.save();
+      // Get current stock before update for logging
+      const productBefore = await Product.findById(item.product);
+      if (!productBefore) continue;
+
+      const previousStock = productBefore.countInStock;
+
+      // Atomic restock
+      const updatedProduct = await Product.findByIdAndUpdate(
+        item.product,
+        { $inc: { countInStock: item.quantity } },
+        { new: true }
+      );
+
+      if (updatedProduct) {
+        // Log the stock change
+        await StockLog.create({
+          product: item.product,
+          order: order._id,
+          changeType: 'RESTOCK',
+          quantity: item.quantity,
+          previousStock: previousStock,
+          newStock: updatedProduct.countInStock,
+          reason: `Order cancelled by admin: ${order._id}`
+        });
       }
     }
 
@@ -340,6 +361,7 @@ export const getAllOrdersAdvanced = async (req: Request, res: Response) => {
 
     const orders = await Order.find(query)
       .populate('user', 'name email')
+      .populate('products.product', 'name price image brand category')
       .sort({ createdAt: -1 });
 
     res.json(orders);
@@ -694,6 +716,127 @@ export const updateOrderStatusAdmin = async (req: Request, res: Response) => {
     res.json({ message: "Order updated successfully", order });
 
   } catch (error: any) {
+    res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+// 12. Get Stock Logs (Admin) - View stock change history
+export const getStockLogs = async (req: Request, res: Response) => {
+  try {
+    const { productId } = req.params;
+    const page = Number(req.query.page) || 1;
+    const limit = Number(req.query.limit) || 20;
+    const changeType = req.query.changeType as string;
+
+    // Build query
+    const query: any = {};
+
+    if (productId && productId !== 'all') {
+      query.product = productId;
+    }
+
+    if (changeType && ['DEDUCTION', 'RESTOCK', 'ADJUSTMENT'].includes(changeType)) {
+      query.changeType = changeType;
+    }
+
+    const skip = (page - 1) * limit;
+
+    const [total, logs] = await Promise.all([
+      StockLog.countDocuments(query),
+      StockLog.find(query)
+        .populate('product', 'name image')
+        .populate('order', 'orderStatus totalAmount')
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+    ]);
+
+    res.json({
+      page,
+      limit,
+      total,
+      totalPages: Math.ceil(total / limit),
+      logs
+    });
+
+  } catch (error: any) {
+    res.status(500).json({ message: "Server Error", error: error.message });
+  }
+};
+
+// 13. Resend Invoice Email (Admin) - Resend invoice to customer
+export const resendInvoiceEmail = async (req: Request, res: Response) => {
+  try {
+    const { orderId } = req.params;
+
+    // Fetch order with populated products
+    const order = await Order.findById(orderId).populate('products.product');
+
+    if (!order) {
+      return res.status(404).json({ message: "Order not found" });
+    }
+
+    // Only allow resending for confirmed orders
+    if (order.orderStatus === 'Pending') {
+      return res.status(400).json({
+        message: "Invoice can only be sent for confirmed orders. Please confirm the order first."
+      });
+    }
+
+    // Fetch user details
+    const user = await User.findById(order.user);
+    if (!user) {
+      return res.status(404).json({ message: "User not found" });
+    }
+
+    // Generate the invoice PDF (same as original - we generate on demand)
+    const { generateInvoicePDF } = await import('../utils/invoiceGenerator.js');
+    const pdfBuffer = await generateInvoicePDF(order, user);
+
+    // Import sendMail for email
+    const { sendMail } = await import('../utils/emailService.js');
+
+    // Send email with invoice attachment
+    const html = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+        <h2 style="color: #2563eb;">Invoice Resent</h2>
+        <p>Hi ${user.name},</p>
+        <p>As requested, please find your invoice for order <strong>${order._id}</strong> attached to this email.</p>
+        
+        <div style="background: #f3f4f6; padding: 15px; border-radius: 8px; margin: 20px 0;">
+          <p><strong>Order ID:</strong> ${order._id}</p>
+          <p><strong>Order Status:</strong> ${order.orderStatus}</p>
+          <p><strong>Total Amount:</strong> ₹${order.totalAmount.toLocaleString('en-IN')}</p>
+        </div>
+        
+        <p>If you have any questions, please contact our support team.</p>
+        <p>Thank you for shopping with us!</p>
+        
+        <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
+        <p style="color: #6b7280; font-size: 12px;">This is an automated message.</p>
+      </div>
+    `;
+
+    const attachments = [{
+      filename: `Invoice_${order._id}.pdf`,
+      content: pdfBuffer
+    }];
+
+    await sendMail(user.email, `Invoice Resent - Order ${order._id}`, html, attachments);
+
+    // Update invoiceResentAt timestamp
+    order.invoiceResentAt = new Date();
+    await order.save();
+
+    res.json({
+      message: "Invoice email resent successfully",
+      sentTo: user.email,
+      orderId: order._id,
+      invoiceResentAt: order.invoiceResentAt
+    });
+
+  } catch (error: any) {
+    console.error("Error resending invoice:", error);
     res.status(500).json({ message: "Server Error", error: error.message });
   }
 };

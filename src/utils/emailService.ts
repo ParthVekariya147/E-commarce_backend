@@ -20,7 +20,7 @@ const transporter = nodemailer.createTransport({
 });
 
 // Helper for sending
-const sendMail = async (to: string, subject: string, html: string, attachments: any[] = []) => {
+export const sendMail = async (to: string, subject: string, html: string, attachments: any[] = []) => {
     try {
         console.log(`[EMAIL SIMULATION] Sending email to ${to} with subject: "${subject}"`);
         // In a real scenario (or if user provides creds), this sends actual email
@@ -85,14 +85,48 @@ export const sendOrderShippedEmail = async (user: any, order: any, trackingId: s
     await sendMail(user.email, `Order Shipped - ${order._id}`, html);
 };
 
-// 4. Order Delivered
+// 4. Order Delivered (with Invoice)
 export const sendOrderDeliveredEmail = async (user: any, order: any) => {
+    // Generate invoice PDF (same as resendInvoiceEmail API)
+    let attachments: any[] = [];
+    try {
+        const invoiceBuffer = await generateInvoicePDF(order, user);
+        attachments = [{
+            filename: `Invoice_${order._id}.pdf`,
+            content: invoiceBuffer
+        }];
+    } catch (err) {
+        console.error("Error generating invoice for delivery email:", err);
+    }
+
     const html = `
-        <h2>Your order has been delivered!</h2>
-        <p>We hope you enjoy your purchase.</p>
-        <p>Please take a moment to leave a review.</p>
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto;">
+            <h2 style="color: #10b981;">🎉 Your Order Has Been Delivered!</h2>
+            <p>Hi ${user.name},</p>
+            <p>Great news! Your order has been successfully delivered.</p>
+            
+            <div style="background: #f3f4f6; padding: 15px; border-radius: 8px; margin: 20px 0;">
+                <p><strong>Order ID:</strong> ${order._id}</p>
+                <p><strong>Total Amount:</strong> ₹${order.totalAmount.toLocaleString('en-IN')}</p>
+                <p><strong>Delivered On:</strong> ${new Date().toLocaleDateString('en-IN', {
+        year: 'numeric',
+        month: 'long',
+        day: 'numeric'
+    })}</p>
+            </div>
+            
+            <p>📄 <strong>Your invoice is attached to this email.</strong></p>
+            <p>We hope you enjoy your purchase! Please take a moment to leave a review and share your experience.</p>
+            
+            <p>If you have any questions or concerns, feel free to contact our support team.</p>
+            <p>Thank you for shopping with us!</p>
+            
+            <hr style="border: none; border-top: 1px solid #e5e7eb; margin: 20px 0;">
+            <p style="color: #6b7280; font-size: 12px;">This is an automated message.</p>
+        </div>
     `;
-    await sendMail(user.email, `Order Delivered - ${order._id}`, html);
+
+    await sendMail(user.email, `Order Delivered - ${order._id}`, html, attachments);
 };
 
 // 5. Order Cancelled
